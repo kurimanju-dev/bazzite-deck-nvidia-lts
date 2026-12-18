@@ -1,0 +1,64 @@
+name: Pascal maintenance
+on:
+  schedule:
+    - cron: '21 6 * * 2'
+  workflow_dispatch:
+    inputs:
+      digest:
+        description: Optional validated sha256 digest to promote after physical testing
+        type: string
+        required: false
+permissions:
+  contents: read
+jobs:
+  upstream:
+    if: github.repository == 'kurimanju-dev/bazzite-deck-nvidia-lts' && !inputs.digest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ublue-os/bazzite
+          ref: main
+          path: candidate
+          persist-credentials: false
+      - name: Check latest upstream and prepare review patch
+        run: |
+          old=$(cat legacy/upstream.lock)
+          new=$(git -C candidate rev-parse HEAD)
+          echo "Review https://github.com/ublue-os/bazzite/compare/$old...$new" >> "$GITHUB_STEP_SUMMARY"
+          (cd candidate && python3 ../legacy/configure.py)
+          echo "$new" > legacy/upstream.lock
+          git diff -- legacy/upstream.lock > update.patch
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: update.patch
+          name: upstream-pin
+          retention-days: 7
+  promote:
+    if: github.repository == 'kurimanju-dev/bazzite-deck-nvidia-lts' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.digest
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+      contents: read
+    steps:
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6
+        with:
+          cosign-release: 'v3.1.3'
+      - name: Verify the original workflow signature and promote without rebuilding
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          repo=ghcr.io/kurimanju-dev/bazzite-deck-nvidia-lts
+          mkdir -p "$HOME/.docker"
+          export REGISTRY_AUTH_FILE="$HOME/.docker/config.json"
+          echo "$GH_TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          cosign verify --certificate-identity "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/.github/workflows/pascal.yml@refs/heads/main" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com "$repo@$DIGEST"
+          skopeo copy --preserve-digests "docker://$repo@$DIGEST" "docker://$repo:stable"
+          test "$(skopeo inspect --format '{{.Digest}}' "docker://$repo:stable")" = "$DIGEST"
+          echo "Stable now points to $DIGEST" >> "$GITHUB_STEP_SUMMARY"
