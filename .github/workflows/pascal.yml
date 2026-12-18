@@ -1,0 +1,114 @@
+name: Pascal Deck
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        type: boolean
+        description: Publish a signed testing build to GHCR
+        default: false
+  push:
+    branches: [legacy-deck]
+    paths: ['legacy/**', '.github/workflows/pascal.yml']
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+concurrency:
+  group: pascal-deck
+  cancel-in-progress: false
+env:
+  IMAGE: bazzite-deck-nvidia-lts
+jobs:
+  build:
+    if: github.repository == 'kurimanju-dev/bazzite-deck-nvidia-lts'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: pin
+        run: |
+          grep -Ex '[0-9a-f]{40}' legacy/upstream.lock
+          echo "revision=$(cat legacy/upstream.lock)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ublue-os/bazzite
+          ref: ${{ steps.pin.outputs.revision }}
+          path: upstream
+          persist-credentials: false
+          submodules: recursive
+      - uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6
+        with:
+          android: false
+          large-packages: false
+          docker-images: false
+      - name: Validate and resolve one target
+        working-directory: upstream
+        run: |
+          python3 ../legacy/configure.py
+          ./build.py resolve --skip-registry --image "$IMAGE" --ref-name testing --sha "$GITHUB_SHA" \
+            --image-vendor kurimanju-dev --push-registry ghcr.io/kurimanju-dev > resolved.json
+          jq '.build_args' resolved.json
+          mkdir -p steam_bootstrap
+      - name: Assemble OS
+        working-directory: upstream
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          ./build.py build --container-mgr buildah --image "$IMAGE" --resolved-json resolved.json \
+            --secret id=GITHUB_TOKEN,env=GITHUB_TOKEN --tag raw-img
+      - name: Verify the kernel, NVIDIA modules, userspace and Steam session
+        run: bash legacy/validate.sh raw-img
+      - name: Apply Labels
+        working-directory: upstream
+        run: |
+          kver=$(podman run --rm raw-img rpm -q --qf "%{VERSION}-%{RELEASE}.%{ARCH}\n" kernel-core)
+          jq --arg kver "$kver" --arg url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" '.labels["ostree.linux"] = $kver | .labels["org.opencontainers.image.source"] = $url' resolved.json > resolved.json.tmp
+          mv resolved.json.tmp resolved.json
+
+          jq -r '.labels | to_entries[] | "\(.key)=\(.value)"' resolved.json > "${RUNNER_TEMP}/labels.txt"
+
+          echo "Labels for the final image:"
+          cat "${RUNNER_TEMP}/labels.txt"
+
+      # chunkah has to be on PATH before ./build.py rechunk runs, since it
+      # cosign-verifies the chunkah image itself as part of that command.
+      # Unconditional (no PR guard) since rechunk runs on every build, not
+      # just publishable ones.
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        with:
+          cosign-release: "v3.1.3"
+
+      # Reprocess raw-img using chunkah which will delete it
+      - name: Run Chunkah
+        id: rechunk
+        working-directory: upstream
+        run: |
+          ./build.py rechunk \
+            --raw-image raw-img \
+            --chunked-image localhost/chunked-img \
+            --labels-file "${RUNNER_TEMP}/labels.txt" \
+            > rechunk.json
+          ref="$(jq -er .ref rechunk.json)"
+          echo "ref=${ref}" >> "$GITHUB_OUTPUT"
+
+
+      - name: Verify final image
+        run: bash legacy/validate.sh localhost/chunked-img
+      - name: Publish and sign candidate
+        if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo="ghcr.io/kurimanju-dev/$IMAGE"
+          echo "$GH_TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          echo "$GH_TOKEN" | cosign login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          podman push --digestfile digest localhost/chunked-img "docker://$repo:run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          ref="$repo@$(cat digest)"
+          cosign sign --yes "$ref"
+          cosign verify --certificate-identity "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/.github/workflows/pascal.yml@refs/heads/main" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com "$ref"
+          skopeo copy --preserve-digests "docker://$ref" "docker://$repo:testing"
+          echo "Verified $ref" >> "$GITHUB_STEP_SUMMARY"
