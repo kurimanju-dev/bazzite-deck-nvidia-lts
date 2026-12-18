@@ -1,13 +1,11 @@
 name: Pascal Deck
 on:
   workflow_dispatch:
-    inputs:
-      publish:
-        type: boolean
-        description: Publish a signed testing build to GHCR
-        default: false
+  pull_request:
+    branches: [main]
+    types: [opened, reopened]
   push:
-    branches: [legacy-deck]
+    branches: [legacy-deck, main]
     paths: ['legacy/**', '.github/workflows/pascal.yml']
 permissions:
   contents: read
