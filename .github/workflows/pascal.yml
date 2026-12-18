@@ -11,8 +11,6 @@ on:
     paths: ['legacy/**', '.github/workflows/pascal.yml']
 permissions:
   contents: read
-  packages: write
-  id-token: write
 concurrency:
   group: pascal-deck
   cancel-in-progress: false
@@ -51,13 +49,12 @@ jobs:
             --image-vendor kurimanju-dev --push-registry ghcr.io/kurimanju-dev > resolved.json
           jq '.build_args' resolved.json
           mkdir -p steam_bootstrap
+      - run: df -h .
       - name: Assemble OS
         working-directory: upstream
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
         run: |
           ./build.py build --container-mgr buildah --image "$IMAGE" --resolved-json resolved.json \
-            --secret id=GITHUB_TOKEN,env=GITHUB_TOKEN --tag raw-img
+            --tag raw-img
       - name: Verify the kernel, NVIDIA modules, userspace and Steam session
         run: bash legacy/validate.sh raw-img
       - name: Apply Labels
@@ -97,18 +94,3 @@ jobs:
 
       - name: Verify final image
         run: bash legacy/validate.sh localhost/chunked-img
-      - name: Publish and sign candidate
-        if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          repo="ghcr.io/kurimanju-dev/$IMAGE"
-          echo "$GH_TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          echo "$GH_TOKEN" | cosign login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          podman push --digestfile digest localhost/chunked-img "docker://$repo:run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          ref="$repo@$(cat digest)"
-          cosign sign --yes "$ref"
-          cosign verify --certificate-identity "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/.github/workflows/pascal.yml@refs/heads/main" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com "$ref"
-          skopeo copy --preserve-digests "docker://$ref" "docker://$repo:testing"
-          echo "Verified $ref" >> "$GITHUB_STEP_SUMMARY"
