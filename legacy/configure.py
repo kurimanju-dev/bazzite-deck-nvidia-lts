@@ -33,3 +33,12 @@ if plan['akmods_tag'] != plan['akmods_nvidia_tag'] or not plan['akmods_tag'].end
     raise SystemExit('akmods mismatch')
 run('--dry-run', 'build', '--image', name, '--container-mgr', 'buildah')
 print(name, plan['akmods_tag'], 'configuration verified')
+
+# The upstream checkout is the build context, including in the weekly preview.
+hook = Path('build_files/bazzite-deck/03-install-gamescope-session.sh')
+patch = Path(__file__).with_name('composition.sh').read_text()
+original = hook.read_text()
+if not original.endswith(patch):
+    if 'pascal-composite' in original:
+        raise SystemExit('Start from a fresh upstream checkout')
+    hook.write_text(original + '\n' + patch)
