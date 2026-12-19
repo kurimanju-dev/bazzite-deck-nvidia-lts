@@ -13,7 +13,7 @@ grep -Fq -- "--force-composition" "$session"
 grep -Fq "$guard &" "$session"
 # Exercise the real X11 property path, including a simulated Steam reset.
 export DISPLAY=:81
-Xvfb "$DISPLAY" -noreset -nolisten tcp -screen 0 640x480x24 &
+__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json LIBGL_ALWAYS_SOFTWARE=1 Xvfb "$DISPLAY" -extension GLX -noreset -nolisten tcp -screen 0 640x480x24 &
 server=$!
 trap "kill $server 2>/dev/null || true" EXIT
 atom=GAMESCOPE_COMPOSITE_FORCE
